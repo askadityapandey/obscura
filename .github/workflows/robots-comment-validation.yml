@@ -1,0 +1,146 @@
+name: Robots inline-comment validation
+on:
+  push:
+    branches: [codex/validate-robots-inline-comments]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  OPENSSL_NO_VENDOR: '1'
+jobs:
+  core:
+    name: PR / Core
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout merge result
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake libclang-dev libssl-dev llvm-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Test CI helpers
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        with:
+          tool: nextest
+          fallback: none
+
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: obscura-ci-dependencies
+          # Only successful main builds save. PRs remain restore-only and
+          # release workflows do not consume this cache.
+          save-if: true
+
+      - name: Repair incomplete V8 cache
+        run: |
+          # rust-cache removes gn_out but can retain V8's build-script metadata.
+          if [[ ! -f target/release/gn_out/obj/librusty_v8.a || ! -s target/release/gn_out/obj/librusty_v8.a ]]; then
+            rm -f -- target/release/gn_out/obj/librusty_v8.a target/release/gn_out/obj/librusty_v8.sum
+            cargo clean --release -p v8
+          fi
+
+      - name: Reproduce the regression on original production code
+        shell: bash
+        run: |
+          git show 96b49561f5682443c560bd602829360d81b7b25f:crates/obscura-net/src/robots.rs > crates/obscura-net/src/robots.rs
+          set +e
+          cargo nextest run --release -p obscura-net --test robots_comments --no-fail-fast > baseline-nextest.log 2>&1
+          result=$?
+          set -e
+          cat baseline-nextest.log
+          test "$result" -eq 100
+          grep -F '3 failed' baseline-nextest.log
+          git restore crates/obscura-net/src/robots.rs
+      - name: Run unchanged public-API regressions with the fix
+        run: cargo nextest run --release -p obscura-net --test robots_comments --no-fail-fast
+
+      - name: Build render release
+        run: cargo build --release -p obscura-cli --bins --features render
+
+      # Workspace tests can rebuild this executable with dev-dependency features.
+      - name: Stage candidate binary for comparison
+        run: install -D -m 0755 target/release/obscura "$RUNNER_TEMP/obscura-ci/obscura-pr"
+
+      - name: Test render configuration
+        run: cargo nextest run --release --features render --no-fail-fast
+
+      - name: Checkout pinned obstacle course
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: h4ckf0r0day/obscura-benchmark
+          ref: 2d08d9a8e860e423b47209434a9fba9c75e6eee6
+          path: obscura-benchmark
+          persist-credentials: false
+
+      - name: Require all 33 obstacle stages
+        run: |
+          OBSCURA_BIN="$RUNNER_TEMP/obscura-ci/obscura-pr" \
+            python3 obscura-benchmark/obstacle-course/run.py \
+              --json --runs 1 --warmup 0 > "$RUNNER_TEMP/obscura-ci/obstacle-candidate.json"
+
+      - name: Upload obstacle evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: core-obstacle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/obscura-ci/obstacle-candidate.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build render and stealth release
+        run: cargo build --release -p obscura-cli --bins --features render,stealth
+
+      - name: Test the stealth transport
+        run: |
+          # The gzip fixture binds loopback. Keep the ordinary suite under the
+          # default SSRF policy, then opt in only for that single focused test.
+          cargo nextest run --release -p obscura-net --features stealth \
+            --no-fail-fast -- --skip stealth_client_decodes_gzip_response
+          OBSCURA_ALLOW_PRIVATE_NETWORK=1 cargo nextest run --release \
+            -p obscura-net --features stealth \
+            stealth_client_decodes_gzip_response --no-fail-fast
+
+      - name: Build no-render release
+        run: cargo build --release -p obscura-cli --bins --no-default-features
+
+      - name: Test no-render configuration
+        run: |
+          # `obscura` uses its default `api` feature for the public library; an
+          # empty feature set is not a supported crate configuration. Test that
+          # no-render API normally and every non-render crate with defaults
+          # disabled. `obscura-render` has paint-only test fixtures, so verify
+          # its feature-minimal library separately without compiling those
+          # fixtures.
+          cargo nextest run --release -p obscura --no-fail-fast
+          cargo nextest run --release --workspace --exclude obscura \
+            --exclude obscura-render \
+            --no-default-features --no-fail-fast
+          cargo check --release -p obscura-render --no-default-features
+
+      - name: Build no-render and stealth release
+        run: cargo build --release -p obscura-cli --bins --no-default-features --features stealth
+
+      - name: Upload candidate binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: obscura-pr-${{ github.run_id }}
+          path: ${{ runner.temp }}/obscura-ci/obscura-pr
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
